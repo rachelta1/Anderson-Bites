@@ -2659,6 +2659,39 @@ function tierComplexityRank(tier, complexity) {
   return 0;
 }
 
+/* "Chicken and ground beef" means the week is chicken and beef. It used to
+   be read as "at least one of each", with the rest of the nights left to
+   variety, so a salmon dinner could fill a gap. Now naming proteins narrows
+   the dinners to those proteins.
+
+   Not narrowed when every protein named is a count ("ground beef one
+   night") or tied to a day ("pork Monday") — those ask for one night and
+   leave the rest open — or when the request asks for variety outright.
+   Returns the allowed protein tags, or null for no narrowing. */
+function proteinsOnlyFrom(instructions) {
+  if (!instructions) return null;
+  const txt = String(instructions).toLowerCase();
+  if (/\b(variety|mix|mixed|anything|whatever|any\s+protein|something\s+else|surprise)\b/.test(txt)) return null;
+  const caps = parseProteinConstraints(instructions);
+  const pinned = new Set(Object.values(parseDinnerDayRequests(instructions)));
+  const MAIN = ['chicken', 'beef', 'pork', 'fish', 'seafood', 'vegetarian'];
+  const named = [...parseProteinRequirements(instructions)]
+    .filter(t => MAIN.includes(t) && caps[t] !== 0);
+  const open = named.filter(t => caps[t] === undefined && !pinned.has(t));
+  return open.length ? new Set(named) : null;
+}
+
+function narrowToProteins(candidates, instructions, nightsNeeded) {
+  const only = proteinsOnlyFrom(instructions);
+  if (!only) return candidates;
+  const narrowed = candidates.filter(r => (r.tags || []).some(t => only.has(t)));
+  // Not enough of those recipes to cover every night: keep the full library
+  // rather than leave a night without dinner.
+  if (narrowed.length >= nightsNeeded) return narrowed;
+  console.warn('[plan] only ' + narrowed.length + ' recipes for ' + [...only].join('/') + ' — using the full library');
+  return candidates;
+}
+
 function buildPlanContext({ recipeDB, days, breakfastPicks, tasks, avoidWeeks, cookingHistory, weekMap, instructions }) {
   const dinnerDays = days.filter(d => d.on);
   const activeBreakfasts = breakfastPicks.filter(p => p && p !== BREAKFAST_NONE);
@@ -2681,7 +2714,7 @@ function buildPlanContext({ recipeDB, days, breakfastPicks, tasks, avoidWeeks, c
       .map(h => h.name)
   );
   recentlyCookedFromWeekMap(weekMap, minOffset, avoidWeeks).forEach(n => recent.add(n));
-  const dinnerCandidates = recipeDB.filter(isAutoplanEligible);
+  const dinnerCandidates = narrowToProteins(recipeDB.filter(isAutoplanEligible), instructions, dinnerDays.length);
   return { dinnerDays, breakfastByDt, tasksByDt, byName, dinnerCandidates, recent };
 }
 
@@ -2744,6 +2777,11 @@ async function pickPlanWithLLM({ apiKey, recipeDB, days, breakfastPicks, tasks, 
   // at 0 (e.g. "no chicken" trumps a positive mention).
   const proteinRequirements = [...parseProteinRequirements(instructions)]
     .filter(tag => proteinCaps[tag] === undefined || proteinCaps[tag] > 0);
+  // Only when the library really was narrowed (enough recipes to cover the week).
+  const onlyProteinsSet = proteinsOnlyFrom(instructions);
+  const onlyProteinsList = onlyProteinsSet &&
+    dinnerCandidates.every(r => (r.tags || []).some(t => onlyProteinsSet.has(t)))
+    ? [...onlyProteinsSet] : null;
 
   // Shuffle the candidate list before sending to the LLM. Same seed → same
   // order, different seed → different order, which nudges the LLM toward
@@ -2815,7 +2853,7 @@ Return ONLY JSON, no prose, no markdown.`;
           tasks: p.tasks || [],
         })), null, 2)}\n\n`
     : '';
-  const user = `${adjustBlock}USER INSTRUCTIONS:\n"""${instructions || ''}"""\n\nPROTEIN_CAPS (hard maximums — number of dinners with each protein tag the plan may contain; missing keys = unlimited):\n${JSON.stringify(proteinCaps)}\n\nDAY_PINS (weekday → protein the user tied to it; that exact day must have a dinner carrying that tag):\n${JSON.stringify(dayPins)}\n\nPASTA_MAX (hard maximum — dinners whose library entry has "isPasta": true, including pasta dishes that also carry a protein tag):\n${pastaCap}\n\nPROTEIN_REQUIRED (proteins the user mentioned — at least one dinner with each tag MUST appear in the plan if a matching recipe exists in the library):\n${JSON.stringify(proteinRequirements)}\n\nDAYS TO PLAN (in order):\n${JSON.stringify(dayInfo, null, 2)}\n\nACTIVE TASKS (must each be placed at most once across the plan):\n${JSON.stringify(activeTaskNames)}\n\nDINNER LIBRARY:\n${JSON.stringify(slim, null, 2)}\n\nRECENTLY COOKED (avoid if possible):\n${JSON.stringify(recentList)}\n\nReturn JSON in this exact shape:\n{\n  "picks": [\n    { "dt": "<dt from DAYS TO PLAN>", "dinnerName": "<exact name from DINNER LIBRARY>", "tasks": ["<task name>", ...], "reason": "<one short sentence>" }\n  ]\n}`;
+  const user = `${adjustBlock}USER INSTRUCTIONS:\n"""${instructions || ''}"""\n\nPROTEIN_CAPS (hard maximums — number of dinners with each protein tag the plan may contain; missing keys = unlimited):\n${JSON.stringify(proteinCaps)}\n\nDAY_PINS (weekday → protein the user tied to it; that exact day must have a dinner carrying that tag):\n${JSON.stringify(dayPins)}\n\nPASTA_MAX (hard maximum — dinners whose library entry has "isPasta": true, including pasta dishes that also carry a protein tag):\n${pastaCap}\n\nPROTEIN_REQUIRED (proteins the user mentioned — at least one dinner with each tag MUST appear in the plan if a matching recipe exists in the library):\n${JSON.stringify(proteinRequirements)}\n\n${onlyProteinsList ? `ONLY_PROTEINS (the user named these proteins, so every dinner must carry one of these tags — the library below is already limited to them. Spread the nights across them rather than leaning on one):\n${JSON.stringify(onlyProteinsList)}\n\n` : ''}DAYS TO PLAN (in order):\n${JSON.stringify(dayInfo, null, 2)}\n\nACTIVE TASKS (must each be placed at most once across the plan):\n${JSON.stringify(activeTaskNames)}\n\nDINNER LIBRARY:\n${JSON.stringify(slim, null, 2)}\n\nRECENTLY COOKED (avoid if possible):\n${JSON.stringify(recentList)}\n\nReturn JSON in this exact shape:\n{\n  "picks": [\n    { "dt": "<dt from DAYS TO PLAN>", "dinnerName": "<exact name from DINNER LIBRARY>", "tasks": ["<task name>", ...], "reason": "<one short sentence>" }\n  ]\n}`;
 
   const text = await callClaude({ apiKey, system, user, thinking: NO_THINKING });
   const parsed = extractJson(text);
@@ -2915,6 +2953,11 @@ Return ONLY JSON, no prose, no markdown.`;
       // Exclusion: if we filtered the candidate pool for the LLM, anything
       // outside it is a violation of the user's reroll request.
       if (usingExclusion && excludeSet.has(recipe.name)) return false;
+      // "Chicken and ground beef" means those: a salmon pick is turned away
+      // even when the model names it from memory rather than the list it got.
+      // An adjustment is the user's own words about a specific night, so it wins.
+      if (!adjustNote && onlyProteinsList &&
+          !(recipe.tags || []).some(t => onlyProteinsList.includes(t))) return false;
       /* Tier gate. If the recipe doesn't satisfy the tier but the pool still
          has something that does, reject the LLM pick so the fallback chooses
          a tier-satisfying alternative.
@@ -3068,7 +3111,11 @@ Return ONLY JSON, no prose, no markdown.`;
       const slotTier = slot.tier || effortTierFor(slot.breakfasts, slot.tasks, slot.d);
       const slotTag = proteinTagOf(slot.dinner);
       // Don't displace another required-tag pick
-      if (slotTag && proteinRequirements.includes(slotTag)) continue;
+      // A required protein can give up a night only if it has more than one.
+      // Otherwise "chicken and ground beef" over an all-chicken pool could
+      // never fit the beef in.
+      if (slotTag && proteinRequirements.includes(slotTag) &&
+          result.filter(x => proteinTagOf(x.dinner) === slotTag).length <= 1) continue;
       const fit = swapInCandidates.find(r =>
         !usedThisRun.has(r.name) &&
         tierAllowsComplexity(slotTier, r.complexity) &&
@@ -3132,7 +3179,7 @@ function pickPlan({ recipeDB, days, breakfastPicks, tasks, avoidWeeks, cookingHi
   // manually-added meals that never made it into cookingHistory.
   recentlyCookedFromWeekMap(weekMap, minOffset, avoidWeeks).forEach(n => recent.add(n));
 
-  const dinnerCandidates = recipeDB.filter(isAutoplanEligible);
+  const dinnerCandidates = narrowToProteins(recipeDB.filter(isAutoplanEligible), instructions, dinnerDays.length);
   const usedThisRun = new Set();
   const rerollSeed = Math.max(1, seed | 0);
 
@@ -3211,7 +3258,11 @@ function pickPlan({ recipeDB, days, breakfastPicks, tasks, avoidWeeks, cookingHi
       const slot = result[i];
       const slotTier = slot.tier || effortTierFor(slot.breakfasts, slot.tasks, slot.d);
       const slotTag = proteinTagOf(slot.dinner);
-      if (slotTag && proteinRequirements.includes(slotTag)) continue;
+      // A required protein can give up a night only if it has more than one.
+      // Otherwise "chicken and ground beef" over an all-chicken pool could
+      // never fit the beef in.
+      if (slotTag && proteinRequirements.includes(slotTag) &&
+          result.filter(x => proteinTagOf(x.dinner) === slotTag).length <= 1) continue;
       const fit = swapInCandidates.find(r =>
         !usedThisRun.has(r.name) && tierAllowsComplexity(slotTier, r.complexity) &&
         !pastaCapBlocks(r, result, pastaCapLocal, i)
