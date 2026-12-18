@@ -1290,7 +1290,9 @@ const DEFAULT_PANTRY = [
   'olive oil','extra-virgin olive oil','vegetable oil','canola oil','sesame oil','avocado oil','coconut oil','cooking spray',
   'vinegar','apple cider vinegar','balsamic vinegar','red wine vinegar','rice vinegar','white vinegar',
   // Dairy / fridge staples
-  'butter','milk','eggs','heavy cream','sour cream','cream cheese',
+  // Not cream cheese: it's bought for a recipe, not kept on hand, and
+  // assuming it was there left it off the list.
+  'butter','milk','eggs','heavy cream','sour cream',
   // Baking
   'flour','all-purpose flour','sugar','brown sugar','powdered sugar','baking powder','baking soda','vanilla','yeast','cornstarch','cocoa powder','chocolate chips',
   // Aromatics
@@ -10183,6 +10185,27 @@ function App() {
     });
     try { localStorage.setItem('ab.migration.clothesV1', 'done'); } catch {}
   }, []); // run once on mount
+
+  /* One-time migration: take cream cheese out of pantries that got it from
+     the old default list. The planner skipped it as "already have", so a
+     recipe that needed a block of it went shopping without one. Anyone who
+     really does keep it on hand can add it back, and this won't remove it
+     again. */
+  useEffect(() => {
+    if (localStorage.getItem('ab.migration.creamCheeseV1') === 'done') return;
+    const strip = () => setPantryStaples(prev => {
+      if (!Array.isArray(prev)) return prev;
+      const next = prev.filter(x => String(x).trim().toLowerCase() !== 'cream cheese');
+      return next.length === prev.length ? prev : next;
+    });
+    strip();
+    try { localStorage.setItem('ab.migration.creamCheeseV1', 'done'); } catch {}
+    // The cloud copy can land a moment after this runs and bring the old
+    // pantry back with it, so check again when it does — this session only.
+    const onCloud = () => setTimeout(strip, 0);
+    window.addEventListener('ab:cloud-updated', onCloud);
+    return () => window.removeEventListener('ab:cloud-updated', onCloud);
+  }, []);
 
   // One-time migration: tag known side dishes with `sides` so they stop being
   // auto-planned as dinners. Runs against localStorage-persisted recipes that
