@@ -203,7 +203,7 @@ The biggest sub-section and the most interesting. Three parts:
   shopping names to `applyPlan` as `alreadyHave` so they come off the
   grocery list too.
 
-  This is the one call that runs on **Opus 5** (`MODEL_DEEP`) with
+  This call, like every AI call, runs on **Opus 5.6** (`CLAUDE_MODEL`), here with
   adaptive thinking — it has to weigh a whole written week against a
   fridge and change as little as possible, while holding the effort
   tiers and the pasta cap. It is also the only flow with **no
@@ -296,12 +296,13 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A[User pastes URL] --> B[fetchPageHtml]
-    B --> C[Extract og:image]
-    B --> D[Trim HTML to 60k chars]
-    D --> E[Send to Claude with RECIPE_SCHEMA_PROMPT]
-    E --> F[Parse JSON response]
-    F --> G[normalizeRecipeFromLlm — pad arrays, default fields]
+    A[User pastes URL] --> B[fetchRecipePage — tries proxies until one has the recipe data]
+    B -->|page has recipe data| C[App copies ingredient lines + steps word for word]
+    C --> D[Claude adds only short names, tags, timings]
+    D --> G[normalizeRecipeFromLlm + withExactText]
+    B -->|no recipe data| E[Claude copies from the page text]
+    E --> F[linesNotOnPage — flags lines that aren't word for word; refuses if most aren't]
+    F --> G
     G --> H[Preview screen]
     H --> I[User taps Save → recipeDB updated]
     I --> J[Cloud sync writes new recipe to Firestore]

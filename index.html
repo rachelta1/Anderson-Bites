@@ -1751,12 +1751,12 @@ Rules — apply consistently:
 INGREDIENTS: short noun phrases, no quantities/units/parens. Strip prep verbs (minced, chopped, sliced, grated, shredded, fresh, diced, halved, thinly, finely, softened, drained, rinsed, "boneless skinless", large, "for serving", "for garnish", "to taste"). Keep "ground", "dried", "frozen", "whole", "low-fat", "extra-virgin" only if material to what to buy.
 
 INGREDIENTS_WITH_QTY: parallel array, SAME LENGTH and ORDER as ingredients.
-- If the input contains source recipe text/HTML (URL import): copy each ingredient line VERBATIM from the source, exactly as written. Preserve original quantity, unit, ingredient, and prep modifier. Do not paraphrase, do not normalize fractions, do not reorder words. Examples: "2 lbs boneless skinless chicken breasts", "1 (15 oz) can black beans, drained and rinsed", "1/2 tsp kosher salt".
+- If the input contains source recipe text/HTML (URL import or pasted recipe): copy each ingredient line VERBATIM from the source, exactly as written. Preserve original quantity, unit, ingredient, and prep modifier. Do not paraphrase, do not normalize fractions, do not reorder words. Examples: "2 lbs boneless skinless chicken breasts", "1 (15 oz) can black beans, drained and rinsed", "1/2 tsp kosher salt".
 - If the input is only a free-form user description (no source recipe): write each line in the same shape ("<qty> <unit> <ingredient>") using the quantities the user mentioned, or omit the qty if the user didn't specify one.
 NEVER drop the quantity when the source has one.
 
 STEPS:
-- If the input contains source recipe text/HTML (URL import): copy the recipe's instructions VERBATIM, in order, one source step per array entry. Do NOT rewrite, paraphrase, summarize, or compress. Do NOT add steps the source didn't have. Do NOT drop steps the source DID have, including:
+- If the input contains source recipe text/HTML (URL import or pasted recipe): copy the recipe's instructions VERBATIM, in order, one source step per array entry. Do NOT rewrite, paraphrase, summarize, or compress. Do NOT add steps the source didn't have. Do NOT drop steps the source DID have, including:
   · prep steps ("Preheat oven to 400°F", "Line a baking sheet with parchment", "Bring a large pot of salted water to a boil")
   · exact temperatures, exact times, doneness checks ("8-10 minutes", "until internal temp reaches 165°F", "until golden brown")
   · per-side / per-batch instructions ("1 minute per side", "in 2 batches")
@@ -1795,44 +1795,21 @@ Example for a sheet-pan chicken shawarma: "sheet pan chicken shawarma, charred s
 
 Output JSON only.`;
 
-/* Two model tiers. Recipe parsing and meal planning are the calls where
-   getting it wrong is visible (a dropped word in an ingredient line becomes a
-   wrong grocery item), so they use the stronger model. Grocery categorization
-   is high-volume and trivial — one label per item — so it runs on the cheap
-   one at roughly a third the price. */
-const MODEL_SMART = 'claude-sonnet-5';  // recipe import + meal planning
-const MODEL_FAST = 'claude-haiku-4-5';  // grocery categorization
-/* Reworking a written week around an unplanned shop is the hardest thing the
-   app asks for: it has to weigh what is already planned against what is in the
-   fridge and change as little as possible, while holding the effort tiers and
-   the pasta cap. It runs rarely and a bad answer costs a real dinner, so it
-   gets the strongest model. */
-const MODEL_DEEP = 'claude-opus-5';     // re-planning around what's on hand
+/* Every AI call runs on this one model. It always thinks (asking it not to is
+   an error), so `effort` is the speed control, and thinking is spent from the
+   same max_tokens as the answer: keep the budgets roomy or long JSON gets cut
+   off partway. */
+const CLAUDE_MODEL = 'claude-opus-5-6';
 
-/* Sonnet 5 thinks by default when `thinking` is omitted, and thinking spends
-   from the SAME max_tokens budget as the answer — so an unbounded setting can
-   truncate a long recipe mid-JSON. Both modes are therefore explicit here.
-   (Haiku 4.5 predates this and must not be sent the field at all.)
-
-   Recipe import gets THINKING: it reads a messy page once and every ingredient
-   line it garbles turns into a wrong grocery item later, and it runs at most a
-   few times a week. Meal planning and categorization stay fast — they're
-   picking from a fixed library and a fixed label set, and the user waits on
-   them more often. */
-const NO_THINKING = { type: 'disabled' };
-const THINKING = { type: 'adaptive' };
-
-async function callClaude({ apiKey, system, user, model, maxTokens, thinking, effort }) {
+async function callClaude({ apiKey, system, user, maxTokens, effort }) {
   const body = {
-    model: model || MODEL_SMART,
-    max_tokens: maxTokens || 8192,
+    model: CLAUDE_MODEL,
+    max_tokens: maxTokens || 16000,
+    thinking: { type: 'adaptive' },
+    output_config: { effort: effort || 'medium' },
     system,
     messages: [{ role: 'user', content: user }],
   };
-  if (thinking) body.thinking = thinking;
-  // Stated rather than inherited: on the one call that pays for thinking, how
-  // deep it goes should be visible here, not left to an API default.
-  if (effort) body.output_config = { effort };
   const resp = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
@@ -1848,8 +1825,9 @@ async function callClaude({ apiKey, system, user, model, maxTokens, thinking, ef
     throw new Error(`Claude API ${resp.status}: ${text.slice(0, 400)}`);
   }
   const data = await resp.json();
-  const block = (data.content || []).find(c => c.type === 'text');
-  return block ? block.text : '';
+  if (data.stop_reason === 'refusal') throw new Error('Claude declined this request. Try again or reword it.');
+  if (data.stop_reason === 'max_tokens') throw new Error('The answer was too long and got cut off. Please try again.');
+  return (data.content || []).filter(c => c.type === 'text').map(c => c.text).join('');
 }
 
 // LLM grocery classification. Returns BOTH the display category AND whether
@@ -1878,9 +1856,8 @@ async function classifyGroceriesWithLLM({ apiKey, names }) {
 Return ONLY JSON, no prose, no markdown. Shape:
 { "<item name as given>": { "category": "<exact label>", "isStaple": <true|false> } }`;
   const user = `Classify each of these grocery items:\n${JSON.stringify(names)}\n\nReturn the JSON mapping.`;
-  // One short label per item — the cheap model handles this well, and this is
-  // the highest-volume call in the app (every new grocery item hits it once).
-  const text = await callClaude({ apiKey, system, user, model: MODEL_FAST, maxTokens: 2048 });
+  // One short label per item, and the highest-volume call in the app.
+  const text = await callClaude({ apiKey, system, user, effort: 'low' });
   const parsed = extractJson(text);
   // Normalize: keep only entries with a valid category. Tolerate the older
   // string-only shape ({ "<name>": "<label>" }) for backward compatibility.
@@ -1916,23 +1893,137 @@ const CORS_PROXIES = [
   // r.jina.ai returns clean extracted text (loses og:image but recipe still parses)
   (u) => `https://r.jina.ai/${u}`,
 ];
-async function fetchPageHtml(url) {
+// A "checking your browser" page arrives with a 200, so it has to be spotted by
+// its words. Handing one to Claude gets a recipe guessed from the web address.
+function looksBlocked(html) {
+  const text = pageText(html);
+  return text.length < 3000 &&
+    /just a moment|access denied|enable javascript|verify(ing)? (that )?you are (a )?human|captcha|are you a robot|unusual traffic|request blocked|403 forbidden/i.test(text);
+}
+
+/* Keeps trying until a proxy returns the page WITH its recipe data, rather than
+   settling for the first response: a proxy that strips the data, or gets a
+   blocked page, used to win over a later one that had the real recipe. */
+async function fetchRecipePage(url) {
   const errors = [];
+  let best = null;
   for (const build of CORS_PROXIES) {
+    const host = build(url).split('/')[2];
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 20000);
     try {
-      const resp = await fetch(build(url));
-      if (resp.ok) {
-        const text = await resp.text();
-        if (text && text.length > 200) return text;
-        errors.push(`empty body from ${build(url).split('/')[2]}`);
-      } else {
-        errors.push(`${resp.status} from ${build(url).split('/')[2]}`);
-      }
+      const resp = await fetch(build(url), { signal: ctl.signal });
+      if (!resp.ok) { errors.push(`${resp.status} from ${host}`); continue; }
+      const html = await resp.text();
+      if (!html || html.length <= 200) { errors.push(`empty body from ${host}`); continue; }
+      if (looksBlocked(html)) { errors.push(`blocked page from ${host}`); continue; }
+      const schema = extractRecipeSchema(html);
+      const exact = exactRecipeFrom(schema) || exactRecipeFromMicrodata(html);
+      if (exact) return { html, schema, exact };
+      if (!best || pageText(html).length > pageText(best.html).length) best = { html, schema, exact: null };
     } catch (e) {
-      errors.push(`${e.message || 'fetch error'} from ${build(url).split('/')[2]}`);
+      errors.push(`${e.message || 'fetch error'} from ${host}`);
+    } finally {
+      clearTimeout(timer);
     }
   }
-  throw new Error(`All proxies failed: ${errors.join('; ')}`);
+  if (best) return best;
+  throw new Error(`Couldn't open that page (${errors.join('; ')}). You can copy the recipe text and paste it into "Describe" instead.`);
+}
+
+/* ── Exact recipe text ──
+   The words of an imported recipe are copied by this code, never retyped by
+   the AI. */
+
+// Recipe data often carries HTML ("<p>Bake&nbsp;…</p>", "&#39;"), sometimes
+// encoded twice.
+function plainText(v) {
+  let t = String(v == null ? '' : v);
+  for (let i = 0; i < 2 && /<[a-z/][^>]*>|&[#a-z0-9]+;/i.test(t); i++) {
+    t = new DOMParser().parseFromString(t, 'text/html').body.textContent || '';
+  }
+  return t.replace(/\s+/g, ' ').trim();
+}
+
+// One block of instructions → its own paragraphs or numbered lines.
+function splitSteps(v) {
+  return String(v || '')
+    .replace(/<\s*(br|\/p|\/li|\/div)\b[^>]*>/gi, '\n')
+    .split(/\n+/)
+    .map(plainText)
+    .map(t => t.replace(/^(?:step\s*)?\d+\s*[.):]\s+/i, ''))
+    .filter(Boolean);
+}
+
+function schemaSteps(node) {
+  if (!node) return [];
+  if (typeof node === 'string') return splitSteps(node);
+  if (Array.isArray(node)) return node.flatMap(schemaSteps);
+  if (typeof node !== 'object') return [];
+  // A step's own text is the full wording; its sub-items only repeat it.
+  if (node.text) return splitSteps(node.text);
+  if (node.itemListElement) return schemaSteps(node.itemListElement);
+  if (node.item) return schemaSteps(node.item);
+  return node.name ? splitSteps(node.name) : [];
+}
+
+function schemaServings(y) {
+  for (const v of (Array.isArray(y) ? y : [y])) {
+    const t = plainText(v);
+    const m = t.match(/\d+/);
+    // "4", "Serves 4", "4 servings" — but not "24 cookies" or "1 loaf".
+    if (m && Number(m[0]) > 0 && (/^\d+$/.test(t) || /serv|people|person|portion/i.test(t))) return Number(m[0]);
+  }
+  return null;
+}
+
+function exactRecipeFrom(schema) {
+  if (!schema) return null;
+  const raw = schema.recipeIngredient || schema.ingredients || [];
+  const lines = (Array.isArray(raw) ? raw : String(raw).split(/\n+/)).map(plainText).filter(Boolean);
+  const steps = schemaSteps(schema.recipeInstructions);
+  if (!lines.length || !steps.length) return null;
+  return { name: plainText(schema.name), servings: schemaServings(schema.recipeYield), lines, steps };
+}
+
+// The older way sites mark up a recipe: attributes on the visible text.
+function exactRecipeFromMicrodata(html) {
+  if (!/itemprop=["']?(recipeIngredient|ingredients)/i.test(html)) return null;
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const lines = [...doc.querySelectorAll('[itemprop="recipeIngredient"],[itemprop="ingredients"]')]
+    .map(el => plainText(el.getAttribute('content') || el.innerHTML)).filter(Boolean);
+  const steps = [...doc.querySelectorAll('[itemprop="recipeInstructions"]')].flatMap(el => {
+    const items = [...el.querySelectorAll('li')];
+    return items.length ? items.flatMap(li => splitSteps(li.innerHTML)) : splitSteps(el.getAttribute('content') || el.innerHTML);
+  });
+  if (!lines.length || !steps.length) return null;
+  const y = doc.querySelector('[itemprop="recipeYield"]');
+  return { name: '', servings: schemaServings(y && (y.getAttribute('content') || y.textContent)), lines, steps };
+}
+
+// Put the page's own words over whatever the AI returned. The AI only supplies
+// the short shopping names, tags and timings.
+function withExactText(recipe, exact) {
+  const names = recipe.ingredients || [];
+  return {
+    ...recipe,
+    name: exact.name || recipe.name,
+    servings: exact.servings || recipe.servings,
+    ingredientsWithQty: exact.lines,
+    ingredients: names.length === exact.lines.length
+      ? names
+      : exact.lines.map(l => (parseItem(l).n || l).split(',')[0].trim() || l),
+    steps: exact.steps,
+  };
+}
+
+// Lines that don't appear word for word on the page. Punctuation, spacing and
+// fraction style ("½" vs "1/2") are ignored; any changed word is not.
+function linesNotOnPage(lines, source) {
+  const norm = t => String(t || '').replace(/\]\([^)]*\)/g, ']')
+    .normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  const page = norm(source);
+  return (lines || []).filter(l => !page.includes(norm(l)));
 }
 
 function extractOgImage(html) {
@@ -1952,16 +2043,15 @@ function extractOgImage(html) {
   return found.find(u => !looksLikeIcon(u)) || null;
 }
 
-function trimHtmlForLlm(html, max) {
-  const limit = max || 80000;
-  let body = html.match(/<body[\s\S]*?<\/body>/i);
-  let text = body ? body[0] : html;
-  text = text.replace(/<script[\s\S]*?<\/script>/gi, '')
-             .replace(/<style[\s\S]*?<\/style>/gi, '')
-             .replace(/<svg[\s\S]*?<\/svg>/gi, '')
-             .replace(/<!--[\s\S]*?-->/g, '');
-  if (text.length > limit) text = text.slice(0, limit);
-  return text;
+// The readable text of a page. Text rather than HTML, and not cut at a fixed
+// length: recipe cards sit at the BOTTOM of long blog posts, so the old limit
+// could send Claude the chatty story and none of the recipe.
+function pageText(html) {
+  const doc = new DOMParser().parseFromString(
+    String(html || '').replace(/<(br|\/p|\/li|\/div|\/h[1-6]|\/tr)\b[^>]*>/gi, '\n$&'), 'text/html');
+  doc.querySelectorAll('script,style,svg,noscript,iframe,nav,footer').forEach(el => el.remove());
+  return (doc.body ? doc.body.textContent : '')
+    .replace(/[ \t\u00a0]+/g, ' ').replace(/\s*\n\s*/g, '\n').trim();
 }
 
 // Pull schema.org Recipe data out of any JSON-LD <script> blocks. Most
@@ -1982,7 +2072,12 @@ function extractRecipeSchema(html) {
     if (!raw) continue;
     let parsed;
     try { parsed = JSON.parse(raw); }
-    catch { continue; }
+    catch {
+      // Raw line breaks inside a string are the usual reason a site's data
+      // won't parse.
+      try { parsed = JSON.parse(raw.replace(/[\u0000-\u001f]+/g, ' ')); }
+      catch { continue; }
+    }
     const recipe = findRecipeNode(parsed);
     if (recipe) return recipe;
   }
@@ -1995,7 +2090,7 @@ function extractRecipeSchema(html) {
 function findRecipeNode(obj) {
   if (!obj || typeof obj !== 'object') return null;
   const t = obj['@type'];
-  if (t === 'Recipe' || (Array.isArray(t) && t.includes('Recipe'))) return obj;
+  if ([].concat(t || []).some(x => /(^|\/)Recipe$/.test(String(x)))) return obj;
   if (Array.isArray(obj['@graph'])) {
     for (const item of obj['@graph']) {
       const r = findRecipeNode(item);
@@ -2013,6 +2108,10 @@ function findRecipeNode(obj) {
       const r = findRecipeNode(item);
       if (r) return r;
     }
+  }
+  for (const k of ['mainEntity', 'mainEntityOfPage']) {
+    const r = findRecipeNode(obj[k]);
+    if (r) return r;
   }
   return null;
 }
@@ -2857,7 +2956,7 @@ Return ONLY JSON, no prose, no markdown.`;
     : '';
   const user = `${adjustBlock}USER INSTRUCTIONS:\n"""${instructions || ''}"""\n\nPROTEIN_CAPS (hard maximums — number of dinners with each protein tag the plan may contain; missing keys = unlimited):\n${JSON.stringify(proteinCaps)}\n\nDAY_PINS (weekday → protein the user tied to it; that exact day must have a dinner carrying that tag):\n${JSON.stringify(dayPins)}\n\nPASTA_MAX (hard maximum — dinners whose library entry has "isPasta": true, including pasta dishes that also carry a protein tag):\n${pastaCap}\n\nPROTEIN_REQUIRED (proteins the user mentioned — at least one dinner with each tag MUST appear in the plan if a matching recipe exists in the library):\n${JSON.stringify(proteinRequirements)}\n\n${onlyProteinsList ? `ONLY_PROTEINS (the user named these proteins, so every dinner must carry one of these tags — the library below is already limited to them. Spread the nights across them rather than leaning on one):\n${JSON.stringify(onlyProteinsList)}\n\n` : ''}DAYS TO PLAN (in order):\n${JSON.stringify(dayInfo, null, 2)}\n\nACTIVE TASKS (must each be placed at most once across the plan):\n${JSON.stringify(activeTaskNames)}\n\nDINNER LIBRARY:\n${JSON.stringify(slim, null, 2)}\n\nRECENTLY COOKED (avoid if possible):\n${JSON.stringify(recentList)}\n\nReturn JSON in this exact shape:\n{\n  "picks": [\n    { "dt": "<dt from DAYS TO PLAN>", "dinnerName": "<exact name from DINNER LIBRARY>", "tasks": ["<task name>", ...], "reason": "<one short sentence>" }\n  ]\n}`;
 
-  const text = await callClaude({ apiKey, system, user, thinking: NO_THINKING });
+  const text = await callClaude({ apiKey, system, user });
   const parsed = extractJson(text);
   if (!parsed || !Array.isArray(parsed.picks)) throw new Error('Bad LLM response shape');
 
@@ -3372,15 +3471,11 @@ async function swapPlanForHavesWithLLM({ apiKey, recipeDB, plan, haves, pastaCap
 
   const user = `WHAT I ACTUALLY HAVE:\n"""${haves}"""\n\nCURRENT PLAN (every dt must come back in your picks):\n${JSON.stringify(current, null, 2)}\n\nPASTA_MAX (hard maximum, counting dinners with "isPasta": true):\n${pastaCap}\n\nRECIPE LIBRARY (dinners not already in the plan):\n${JSON.stringify(slim, null, 2)}`;
 
-  /* Adaptive thinking, deliberately. This is a constraint problem — fewest
-     swaps, tier gates, pasta cap, no duplicates — and it is the one call worth
-     paying to reason through. Opus 5 thinks by default anyway; turning it off
-     on that model is a documented way to get a truncated answer or stray
-     reasoning tags in the JSON. Thinking spends from the same max_tokens as
-     the answer, hence the bigger budget. */
+  /* High effort, deliberately: fewest swaps, tier gates, pasta cap and no
+     duplicates all at once is the one call worth waiting on. */
   const text = await callClaude({
     apiKey, system: REPLAN_SYSTEM, user,
-    model: MODEL_DEEP, thinking: THINKING, effort: 'high', maxTokens: 16000,
+    effort: 'high',
   });
   const parsed = extractJson(text);
   if (!parsed || !Array.isArray(parsed.picks)) throw new Error('Bad re-plan response shape');
@@ -7480,6 +7575,7 @@ function AddRecipeURLScreen({ onBack, apiKey, onSave, onTab }) {
   const [url, setUrl] = useState('');
   const [stage, setStage] = useState('input'); // input | loading | preview | error
   const [data, setData] = useState(null);
+  const [unverified, setUnverified] = useState([]); // lines that aren't word for word
   const [errMsg, setErrMsg] = useState('');
 
   const importIt = async () => {
@@ -7488,35 +7584,37 @@ function AddRecipeURLScreen({ onBack, apiKey, onSave, onTab }) {
     setStage('loading');
     setErrMsg('');
     try {
-      const html = await fetchPageHtml(trimmed);
-      // PREFER structured Recipe data when the site publishes it. JSON-LD
-      // has the canonical ingredient list (with fractions intact) and the
-      // canonical instruction steps in clean form — no "jump to recipe"
-      // buttons, no ads, no related-article noise. The LLM's job becomes
-      // a near-mechanical copy.
-      const recipeSchema = extractRecipeSchema(html);
+      const { html, schema, exact } = await fetchRecipePage(trimmed);
       // The recipe's own published photo first, the page's og:image second.
       // og:image describes the PAGE, so on a consent wall or bot-block it is
       // the site logo — which is how recipes ended up wearing an icon.
-      const pageImage = extractSchemaImage(recipeSchema) || extractOgImage(html);
-      let userMsg;
-      if (recipeSchema) {
-        const schemaJson = JSON.stringify(recipeSchema, null, 2).slice(0, 60000);
-        userMsg = `Source URL: ${trimmed}\n\nThis is a URL IMPORT. The site published structured Recipe data (schema.org JSON-LD) below — this is the CANONICAL source of truth.\n\nCopy each entry of recipeIngredient VERBATIM into ingredientsWithQty (preserve every fraction, unit, and prep modifier exactly — "1/2 cup", "2/3 lb", "1 (15 oz) can", etc.).\n\nCopy each entry of recipeInstructions VERBATIM into steps. recipeInstructions may be:\n- an array of HowToStep objects (use the .text field of each)\n- an array of HowToSection objects with itemListElement (flatten in order, use .text from each step)\n- an array of plain strings (use as-is)\n- a single string (split by sentence/numbered step)\nKeep prep instructions ("Preheat oven to..."), exact times, exact temperatures, and doneness cues. Do NOT paraphrase, summarize, or invent. Set "url" to the source URL.\n\n--- STRUCTURED RECIPE DATA ---\n${schemaJson}\n--- END ---`;
+      const pageImage = extractSchemaImage(schema) || extractOgImage(html);
+      const fallback = { url: trimmed, image: pageImage };
+      let recipe, notExact = [];
+      if (exact) {
+        const text = await callClaude({
+          apiKey,
+          system: RECIPE_SCHEMA_PROMPT,
+          user: `Source URL: ${trimmed}\n\nThe app has already copied this recipe's ingredient lines and steps word for word. Fill in everything else. Return "ingredientsWithQty": [] and "steps": []. "ingredients" must have exactly ${exact.lines.length} entries, one short name per ingredient line, in the same order.\n\n${JSON.stringify(exact, null, 2)}`,
+        });
+        recipe = withExactText(normalizeRecipeFromLlm(extractJson(text), fallback), exact);
       } else {
-        const cleaned = trimHtmlForLlm(html, 60000);
-        userMsg = `Source URL: ${trimmed}\n\nThis is a URL IMPORT. The site does NOT publish structured Recipe data, so extract from the HTML below. Copy the recipe's ingredients (with quantities, including fractions like "1/2 cup") and instruction steps VERBATIM — do not paraphrase, summarize, or invent. Preserve every step exactly as written, including prep ("Preheat oven to 400°F"), exact times, exact temperatures, and doneness cues. Set "url" to the source URL.\n\n--- HTML START ---\n${cleaned}\n--- HTML END ---`;
+        const page = pageText(html);
+        const text = await callClaude({
+          apiKey,
+          system: RECIPE_SCHEMA_PROMPT,
+          user: `Source URL: ${trimmed}\n\nThis is a URL IMPORT. Below is the text of the page. Copy the ingredient lines and steps VERBATIM. If the page text does not contain a recipe's ingredients and steps, return {"noRecipe": true} — never fill in a recipe from the title, the URL or general knowledge.\n\n--- PAGE TEXT START ---\n${page}\n--- PAGE TEXT END ---`,
+          effort: 'high',
+        });
+        const parsed = extractJson(text);
+        recipe = normalizeRecipeFromLlm(parsed, fallback);
+        const badLines = linesNotOnPage(recipe.ingredientsWithQty, page);
+        if (parsed.noRecipe || !recipe.ingredients.length || badLines.length > recipe.ingredients.length / 2) {
+          throw new Error('Couldn\'t read the recipe on that page, so nothing was imported. You can copy the recipe text and paste it into "Describe" instead.');
+        }
+        notExact = [...badLines, ...linesNotOnPage(recipe.steps, page)];
       }
-      const text = await callClaude({
-        apiKey,
-        system: RECIPE_SCHEMA_PROMPT,
-        user: userMsg,
-        thinking: THINKING,
-        effort: 'high',
-        maxTokens: 16000,
-      });
-      const parsed = extractJson(text);
-      const recipe = normalizeRecipeFromLlm(parsed, { url: trimmed, image: pageImage });
+      setUnverified(notExact);
       setData(recipe);
       setStage('preview');
     } catch (e) {
@@ -7566,6 +7664,13 @@ function AddRecipeURLScreen({ onBack, apiKey, onSave, onTab }) {
           </div>
         )}
 
+        {stage === 'preview' && unverified.length > 0 && (
+          <div style={{ background:'#2a2414', border:'1.5px solid #5a4a20', borderRadius:10, padding:'10px 12px', marginBottom:10, fontSize:15, color:'#e2c990', lineHeight:1.5 }}>
+            ⚠ These don't match the page word for word. Check them against the original:
+            {unverified.map((l, k) => <div key={k} style={{ marginTop:4 }}>• {l}</div>)}
+          </div>
+        )}
+
         {stage === 'preview' && <RecipePreviewCard data={data} onChange={setData} />}
 
         <div style={{ height:12 }} />
@@ -7604,10 +7709,8 @@ function AddRecipeDescribeScreen({ onBack, apiKey, onSave, onTab }) {
       const out = await callClaude({
         apiKey,
         system: RECIPE_SCHEMA_PROMPT,
-        thinking: THINKING,
         effort: 'high',
-        maxTokens: 16000,
-        user: `Build a recipe from this description. Leave "url" as an empty string. Description:\n\n${text}`,
+        user: `Build a recipe from the text below. Leave "url" as an empty string. If the text is a written-out recipe (it has its own ingredient list or steps), treat it as source recipe text and copy those ingredient lines and steps VERBATIM. Only if it is a loose description, write the recipe from it.\n\n${text}`,
       });
       const parsed = extractJson(out);
       // Pass the original description through as searchHint so the image
