@@ -203,7 +203,7 @@ The biggest sub-section and the most interesting. Three parts:
   shopping names to `applyPlan` as `alreadyHave` so they come off the
   grocery list too.
 
-  This is the one call that runs on **Opus 5.6** (`MODEL_DEEP`), with
+  This call runs on **Opus 5.6** (`MODEL_DEEP`, also used by "Describe a Recipe"), with
   adaptive thinking — it has to weigh a whole written week against a
   fridge and change as little as possible, while holding the effort
   tiers and the pasta cap. It is also the only flow with **no

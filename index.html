@@ -1374,9 +1374,22 @@ const NEVER_STAPLE_PATTERNS = [
      as staples, which is what they are. */
   /^(?!.*\b(broth|stock|bouillon|sauce|seasoning|rub|powder|paste|extract|granules?)\b)(?=.*\b(chicken|beef|pork|lamb|veal|turkey|duck|ham|bacon|sausage|salami|prosciutto|chorizo|pepperoni|salmon|tuna|cod|tilapia|halibut|haddock|trout|snapper|shrimp|prawns?|scallops?|crab|lobster|mussels?|clams?|oysters?|anchov\w+|steak|mince|brisket|tenderloin|sirloin|ribs?|thighs?|drumsticks?|cutlets?|chops?|fillets?|roast)\b).*$/i,
 ];
+/* Half-and-half is bought for a recipe, however it's spelled. Without this,
+   "heavy cream or half-and-half" was skipped because heavy cream is on the
+   pantry list. */
+const HALF_AND_HALF = /\bhalf[\s-]*(?:and|&|n)[\s-]*half\b/i;
+NEVER_STAPLE_PATTERNS.push(HALF_AND_HALF);
 function isNeverStaple(name) {
   const lo = (name || '').toLowerCase();
   return NEVER_STAPLE_PATTERNS.some(re => re.test(lo));
+}
+
+// The AI sorter's "you already have this" only counts for shelf-stable things.
+// Anything fresh or frozen stays on the list whatever it says: missing it
+// costs a dinner, and the pantry list already covers what's really kept in.
+function aiSaysStaple(name, entry) {
+  if (!entry || typeof entry !== 'object' || !entry.isStaple) return false;
+  return !isNeverStaple(name) && !/Dairy|Meat|Produce|Bakery|Frozen/.test(entry.category || '');
 }
 
 // Map every recipe ingredient to a single deduped pantry "concept" — or null
@@ -1408,6 +1421,8 @@ function classifyPantry(pantryStaples) {
   return (ing) => {
     if (!ing) return null;
     const lo = ing.toLowerCase();
+    // Unless you put half-and-half in the pantry list yourself.
+    if (HALF_AND_HALF.test(lo)) return stapleList.find(p => HALF_AND_HALF.test(p)) || null;
     // Fresh produce / specialty items always go on the list, even if a staple
     // word appears inside the name (e.g. "red bell pepper" contains "pepper").
     if (isNeverStaple(lo)) return null;
@@ -1798,9 +1813,9 @@ Output JSON only.`;
 /* One model per kind of job. All three think before answering, so `effort` is
    the speed control, and thinking is spent from the same max_tokens as the
    answer: keep the budgets roomy or long JSON gets cut off partway. */
-const MODEL_SMART = 'claude-sonnet-5-6';  // recipe import + meal planning
+const MODEL_SMART = 'claude-sonnet-5-6';  // importing from a link + meal planning
 const MODEL_FAST = 'claude-haiku-5-5';    // grocery sorting: simple, high volume
-const MODEL_DEEP = 'claude-opus-5-6';     // re-planning around what's on hand
+const MODEL_DEEP = 'claude-opus-5-6';     // making up recipes + re-planning around what's on hand
 
 async function callClaude({ apiKey, system, user, model, maxTokens, effort }) {
   const body = {
@@ -4951,10 +4966,10 @@ function parseItem(text) {
   //   - integer: "2"
   //   - unicode fraction: ½ ⅓ ⅔ ¼ ¾ ⅛ ⅜ ⅝ ⅞ ⅕ ⅖ ⅗ ⅘ ⅙ ⅚
   // Mixed numbers accept space or hyphen ("1 1/2" and Taste-of-Home's "1-1/2").
-  const NUM = '(?:\\d+[\\s-]\\d+\\/\\d+|\\d+\\/\\d+|\\d+(?:\\.\\d+)?|[½⅓⅔¼¾⅛⅜⅝⅞⅕⅖⅗⅘⅙⅚])';
+  const NUM = '(?:\\d+\\s*[½⅓⅔¼¾⅛⅜⅝⅞⅕⅖⅗⅘⅙⅚]|\\d+[\\s-]\\d+\\/\\d+|\\d+\\/\\d+|\\d+(?:\\.\\d+)?|[½⅓⅔¼¾⅛⅜⅝⅞⅕⅖⅗⅘⅙⅚])';
   // Unit tokens that count as part of the qty (optional). Plural variants
   // included so "2 cans" parses as one qty token, not "2" + name "cans".
-  const UNIT = '\\s*(?:pounds?|lb|lbs|ounces?|oz|kg|grams?|g|cups?|tablespoons?|tbsp|teaspoons?|tsp|jars?|box(?:es)?|bags?|cans?|bottles?|bunch(?:es)?|heads?|cloves?|packages?|pkg|sticks?|slices?|pieces?|fillets?|liters?|litres?|ml|inch|in|pinch|dash)?';
+  const UNIT = '\\s*(?:pounds?|lb|lbs|ounces?|oz|kg|grams?|g|cups?|tablespoons?|tbsp|teaspoons?|tsp|jars?|box(?:es)?|bags?|cans?|bottles?|bunch(?:es)?|heads?|cloves?|packages?|pkg|sticks?|slices?|pieces?|fillets?|liters?|litres?|pints?|quarts?|gallons?|cartons?|containers?|ml|inch|in|pinch|dash)?';
   // Inline parenthetical sizing like "(15 oz)" common in canned goods.
   const PAREN = '(?:\\s*\\([^)]*\\))?';
   // Some sites write "2 (15 oz) cans tomatoes" — the trailing unit lives
@@ -4986,6 +5001,11 @@ const QTY_UNIT_TABLE = (() => {
   add(['kg'], 'kg', 'kg');
   add(['ml'], 'ml', 'ml');
   add(['l','liter','liters','litre','litres'], 'L', 'L');
+  add(['pint','pints'], 'pint', 'pints');
+  add(['quart','quarts'], 'quart', 'quarts');
+  add(['gallon','gallons'], 'gallon', 'gallons');
+  add(['carton','cartons'], 'carton', 'cartons');
+  add(['container','containers'], 'container', 'containers');
   add(['can','cans'], 'can', 'cans');
   add(['jar','jars'], 'jar', 'jars');
   add(['bag','bags'], 'bag', 'bags');
@@ -5006,11 +5026,12 @@ const QTY_UNIT_TABLE = (() => {
 
 function parseQtySegment(seg) {
   const s = String(seg || '').trim();
-  const m = s.match(/^(\d+[\s-]\d+\/\d+|\d+\/\d+|\d+(?:\.\d+)?|[½⅓⅔¼¾⅛⅜⅝⅞⅕⅖⅗⅘⅙⅚])\s*(.*)$/);
+  const m = s.match(/^(\d+\s*[½⅓⅔¼¾⅛⅜⅝⅞⅕⅖⅗⅘⅙⅚]|\d+[\s-]\d+\/\d+|\d+\/\d+|\d+(?:\.\d+)?|[½⅓⅔¼¾⅛⅜⅝⅞⅕⅖⅗⅘⅙⅚])\s*(.*)$/);
   if (!m) return null;
   let num;
   const numStr = m[1];
   if (QTY_FRACTIONS[numStr] != null) num = QTY_FRACTIONS[numStr];
+  else if (QTY_FRACTIONS[numStr.slice(-1)] != null) num = parseInt(numStr, 10) + QTY_FRACTIONS[numStr.slice(-1)];  // "1½"
   else if (/^\d+[\s-]\d+\/\d+$/.test(numStr)) {
     const [whole, frac] = numStr.split(/[\s-]+/);
     const [a, b] = frac.split('/').map(Number);
@@ -5295,6 +5316,8 @@ function groceryKey(name) {
   if (!original) return '';
   let s = original
     .split(',')[0]                 // "carrots, chopped" → "carrots"
+    // One word, so every spelling is one row and "half" isn't taken for a cut.
+    .replace(new RegExp(HALF_AND_HALF.source, 'gi'), 'half-and-half')
     .replace(/\([^)]*\)/g, ' ')    // drop "(about 2 cups)"
     .replace(/[^a-z0-9\s-]/g, ' ')
     .replace(/\s+/g, ' ')
@@ -6466,7 +6489,7 @@ function GroceryScreen({ onTab, items, setItems, pantryStaples, setPantryStaples
         Object.entries(map).forEach(([k, v]) => {
           const lo = k.toLowerCase();
           updates[lo] = v;
-          if (v && v.isStaple) stapleKeys.add(lo);
+          if (aiSaysStaple(k, v)) stapleKeys.add(lo);
         });
         if (Object.keys(updates).length) setCatCache(prev => ({ ...prev, ...updates }));
         if (stapleKeys.size) {
@@ -7710,7 +7733,7 @@ function AddRecipeDescribeScreen({ onBack, apiKey, onSave, onTab }) {
       const out = await callClaude({
         apiKey,
         system: RECIPE_SCHEMA_PROMPT,
-        effort: 'high',
+        model: MODEL_DEEP, effort: 'high',
         user: `Build a recipe from the text below. Leave "url" as an empty string. If the text is a written-out recipe (it has its own ingredient list or steps), treat it as source recipe text and copy those ingredient lines and steps VERBATIM. Only if it is a loose description, write the recipe from it.\n\n${text}`,
       });
       const parsed = extractJson(out);
@@ -9186,7 +9209,7 @@ function AutoPlanScreen({
         if (concept) return false;
         // LLM cache says staple → drop.
         const cached = catCache[lo];
-        if (cached && typeof cached === 'object' && cached.isStaple) return false;
+        if (aiSaysStaple(name, cached)) return false;
         return true;
       });
       if (before !== nextList.length) {
@@ -9227,7 +9250,7 @@ function AutoPlanScreen({
           Object.entries(map).forEach(([k, v]) => {
             const lo = k.toLowerCase();
             updates[lo] = v;
-            if (v && v.isStaple) stapleKeys.add(lo);
+            if (aiSaysStaple(k, v)) stapleKeys.add(lo);
           });
           if (Object.keys(updates).length) setCatCache(prev => ({ ...prev, ...updates }));
           if (stapleKeys.size) {
