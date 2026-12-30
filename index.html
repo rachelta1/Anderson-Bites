@@ -1795,15 +1795,16 @@ Example for a sheet-pan chicken shawarma: "sheet pan chicken shawarma, charred s
 
 Output JSON only.`;
 
-/* Every AI call runs on this one model. It always thinks (asking it not to is
-   an error), so `effort` is the speed control, and thinking is spent from the
-   same max_tokens as the answer: keep the budgets roomy or long JSON gets cut
-   off partway. */
-const CLAUDE_MODEL = 'claude-opus-5-6';
+/* One model per kind of job. All three think before answering, so `effort` is
+   the speed control, and thinking is spent from the same max_tokens as the
+   answer: keep the budgets roomy or long JSON gets cut off partway. */
+const MODEL_SMART = 'claude-sonnet-5-6';  // recipe import + meal planning
+const MODEL_FAST = 'claude-haiku-5-5';    // grocery sorting: simple, high volume
+const MODEL_DEEP = 'claude-opus-5-6';     // re-planning around what's on hand
 
-async function callClaude({ apiKey, system, user, maxTokens, effort }) {
+async function callClaude({ apiKey, system, user, model, maxTokens, effort }) {
   const body = {
-    model: CLAUDE_MODEL,
+    model: model || MODEL_SMART,
     max_tokens: maxTokens || 16000,
     thinking: { type: 'adaptive' },
     output_config: { effort: effort || 'medium' },
@@ -1857,7 +1858,7 @@ Return ONLY JSON, no prose, no markdown. Shape:
 { "<item name as given>": { "category": "<exact label>", "isStaple": <true|false> } }`;
   const user = `Classify each of these grocery items:\n${JSON.stringify(names)}\n\nReturn the JSON mapping.`;
   // One short label per item, and the highest-volume call in the app.
-  const text = await callClaude({ apiKey, system, user, effort: 'low' });
+  const text = await callClaude({ apiKey, system, user, model: MODEL_FAST, effort: 'low' });
   const parsed = extractJson(text);
   // Normalize: keep only entries with a valid category. Tolerate the older
   // string-only shape ({ "<name>": "<label>" }) for backward compatibility.
@@ -3475,7 +3476,7 @@ async function swapPlanForHavesWithLLM({ apiKey, recipeDB, plan, haves, pastaCap
      duplicates all at once is the one call worth waiting on. */
   const text = await callClaude({
     apiKey, system: REPLAN_SYSTEM, user,
-    effort: 'high',
+    model: MODEL_DEEP, effort: 'high',
   });
   const parsed = extractJson(text);
   if (!parsed || !Array.isArray(parsed.picks)) throw new Error('Bad re-plan response shape');
