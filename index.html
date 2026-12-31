@@ -1944,7 +1944,8 @@ async function fetchRecipePage(url) {
     }
   }
   if (best) return best;
-  throw new Error(`Couldn't open that page (${errors.join('; ')}). You can copy the recipe text and paste it into "Describe" instead.`);
+  console.warn('[import] could not open', url, errors);
+  throw new Error("This site won't let the app open its pages. Your phone still can: follow the steps below.");
 }
 
 /* ── Exact recipe text ──
@@ -7602,13 +7603,23 @@ function AddRecipeURLScreen({ onBack, apiKey, onSave, onTab }) {
   const [unverified, setUnverified] = useState([]); // lines that aren't word for word
   const [errMsg, setErrMsg] = useState('');
 
+  // Some sites (Allrecipes for one) refuse every service that could open the
+  // page for us, Claude included. The phone's own browser always can, so the
+  // page's text can be pasted here and goes through the same checks.
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasted, setPasted] = useState('');
+  const link = /^https?:\/\//i.test(url.trim()) ? url.trim() : '';
+
   const importIt = async () => {
     const trimmed = url.trim();
-    if (!trimmed) { setErrMsg('Paste a recipe URL first.'); setStage('error'); return; }
+    const pastedText = pasted.trim();
+    if (!trimmed && !pastedText) { setErrMsg('Paste a recipe URL first.'); setStage('error'); return; }
     setStage('loading');
     setErrMsg('');
     try {
-      const { html, schema, exact } = await fetchRecipePage(trimmed);
+      const { html, schema, exact } = pastedText
+        ? { html: '', schema: null, exact: null }
+        : await fetchRecipePage(trimmed);
       // The recipe's own published photo first, the page's og:image second.
       // og:image describes the PAGE, so on a consent wall or bot-block it is
       // the site logo — which is how recipes ended up wearing an icon.
@@ -7623,7 +7634,7 @@ function AddRecipeURLScreen({ onBack, apiKey, onSave, onTab }) {
         });
         recipe = withExactText(normalizeRecipeFromLlm(extractJson(text), fallback), exact);
       } else {
-        const page = pageText(html);
+        const page = pastedText || pageText(html);
         const text = await callClaude({
           apiKey,
           system: RECIPE_SCHEMA_PROMPT,
@@ -7634,7 +7645,9 @@ function AddRecipeURLScreen({ onBack, apiKey, onSave, onTab }) {
         recipe = normalizeRecipeFromLlm(parsed, fallback);
         const badLines = linesNotOnPage(recipe.ingredientsWithQty, page);
         if (parsed.noRecipe || !recipe.ingredients.length || badLines.length > recipe.ingredients.length / 2) {
-          throw new Error('Couldn\'t read the recipe on that page, so nothing was imported. You can copy the recipe text and paste it into "Describe" instead.');
+          throw new Error(pastedText
+            ? "Couldn't find the ingredients and steps in what you pasted, so nothing was imported. Make sure both are included, then try again."
+            : "Couldn't read the recipe on that page, so nothing was imported. You can paste its text instead: follow the steps below.");
         }
         notExact = [...badLines, ...linesNotOnPage(recipe.steps, page)];
       }
@@ -7643,6 +7656,7 @@ function AddRecipeURLScreen({ onBack, apiKey, onSave, onTab }) {
       setStage('preview');
     } catch (e) {
       setErrMsg(e.message || String(e));
+      setPasteOpen(true);
       setStage('error');
     }
   };
@@ -7667,7 +7681,7 @@ function AddRecipeURLScreen({ onBack, apiKey, onSave, onTab }) {
           className="text-input"
           type="url"
           value={url}
-          onChange={e => setUrl(e.target.value)}
+          onChange={e => { setUrl(e.target.value); setPasted(''); }}  // pasted text belongs to the old link
           placeholder="https://allrecipes.com/…"
           autoCapitalize="none"
           autoCorrect="off"
@@ -7678,7 +7692,7 @@ function AddRecipeURLScreen({ onBack, apiKey, onSave, onTab }) {
 
         {stage === 'loading' && (
           <div style={{ background:'#17172a', border:'1.5px solid #2e2e50', borderRadius:12, padding:14, fontSize:16, color:'#bbb', textAlign:'center' }}>
-            ✦ Fetching page and extracting recipe…
+            {pasted.trim() ? '✦ Reading the recipe you pasted…' : '✦ Fetching page and extracting recipe…'}
           </div>
         )}
 
@@ -7688,9 +7702,34 @@ function AddRecipeURLScreen({ onBack, apiKey, onSave, onTab }) {
           </div>
         )}
 
+        {(stage === 'input' || stage === 'error') && !pasteOpen && (
+          <div onClick={() => setPasteOpen(true)} style={{ fontSize:15, color:'var(--purple-light)', padding:'6px 0', cursor:'pointer' }}>
+            Link not working? Paste the recipe text instead
+          </div>
+        )}
+
+        {(stage === 'input' || stage === 'error') && pasteOpen && (
+          <div style={{ marginTop:12 }}>
+            <div style={{ fontSize:16, color:'#bbb', lineHeight:1.6, marginBottom:10 }}>
+              1. {link
+                ? <a href={link} target="_blank" rel="noopener noreferrer" style={{ color:'var(--purple-light)' }}>Open the recipe ↗</a>
+                : 'Open the recipe in your browser'}<br />
+              2. Press and hold on some text, tap Select All, then Copy<br />
+              3. Come back, paste it here, and tap Import
+            </div>
+            <textarea
+              className="text-input"
+              value={pasted}
+              onChange={e => setPasted(e.target.value)}
+              placeholder="Paste here. Extra text from the page is fine."
+              style={{ height:150, lineHeight:1.4, resize:'none' }}
+            />
+          </div>
+        )}
+
         {stage === 'preview' && unverified.length > 0 && (
           <div style={{ background:'#2a2414', border:'1.5px solid #5a4a20', borderRadius:10, padding:'10px 12px', marginBottom:10, fontSize:15, color:'#e2c990', lineHeight:1.5 }}>
-            ⚠ These don't match the page word for word. Check them against the original:
+            ⚠ These don't match the {pasted.trim() ? 'text you pasted' : 'page'} word for word. Check them against the original:
             {unverified.map((l, k) => <div key={k} style={{ marginTop:4 }}>• {l}</div>)}
           </div>
         )}
